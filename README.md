@@ -1,108 +1,124 @@
-# Field Capture: offline capture + sync prototype
+# Field Capture
 
-Take-home for Sledge. A single-screen React Native (Expo, TypeScript) app where you capture photos and voice notes with no connection, kill the app, reopen it, and nothing is gone. When the connection comes back the queue uploads by itself, and every item shows where it is: `pending`, `syncing`, `synced` or `error`.
+Take-home for Sledge. A small React Native app (Expo + TypeScript) for capturing photos and voice notes with no signal. Captures are saved on the phone first and uploaded when the connection is back. Each one shows its state: pending, syncing, synced or error.
 
-I spent the time on the sync logic, not on features. One screen, no auth, no navigation.
+It's one screen. I put the time into the sync logic and kept everything else minimal.
 
-## Run it
+## Running it
 
-Needs Node 22.18+ (the tests run TypeScript directly with `node --test`).
+You need Node 22.18 or newer.
 
 ```bash
 npm install
-npm run server      # mock upload API on :8787, fails ~30% of uploads
-npm test            # sync engine tests, plain Node
-npm run typecheck   # tsc --noEmit
+npm run server     # mock upload API on port 8787
+npm test           # sync engine tests
 ```
 
-Then the app, in a second terminal:
+In another terminal, start the app:
 
 ```bash
-npx expo start                      # Expo Go, fine for poking around
-npx expo run:android --variant release    # what I'd record the demo with
+npx expo run:android --variant release
+# or
 npx expo run:ios --configuration Release
 ```
 
-**Server address.** `localhost` on a phone is the phone. The app picks a default that works on emulators (`10.0.2.2:8787` on the Android emulator, `localhost:8787` on the iOS simulator). On a physical device, point it at your laptop's LAN IP, with the phone on the same Wi-Fi:
+`npx expo start` with Expo Go also works for a quick look, but use a release build to try the offline flow. In Expo Go the JS is served from your laptop, so if you kill the app in airplane mode it can't load itself again.
+
+### Pointing the app at the server
+
+On an emulator there's nothing to set up. The Android emulator reaches your machine at `10.0.2.2` and the iOS simulator uses `localhost`, and the app picks the right one.
+
+On a real phone, `localhost` is the phone, so give it your laptop's IP. Phone and laptop need to be on the same Wi-Fi.
 
 ```bash
-EXPO_PUBLIC_SERVER_URL=http://192.168.1.23:8787 npx expo start
+EXPO_PUBLIC_SERVER_URL=http://192.168.1.23:8787 npx expo run:android --variant release
 ```
 
-`npm run server` prints the addresses it's reachable on. The one config constant is in [`src/config.ts`](src/config.ts), and the app shows the URL it's using in the footer so a wrong address is obvious.
+The server prints its LAN addresses when it starts. The app shows the URL it's using at the bottom of the screen, and the setting lives in `src/config.ts`.
 
-**Why a release build for the demo.** In Expo Go (or any dev build) the JavaScript is served by Metro on your laptop. Turn on airplane mode, kill the app, reopen it, and it can't load its own code. That's a dev-tooling limit, not an app one. A release build has the bundle inside it, so kill/reopen works offline like it would for a real user.
+### Mock server
 
-Mock server knobs: `FAIL_RATE=0.5 npm run server` (0 to 1), `LATENCY_MS=600`, `PORT=8787`. `curl localhost:8787/received` lists what it has.
+It fails about 30% of uploads so you can see errors and retries.
+
+```bash
+FAIL_RATE=0.6 npm run server         # more failures
+FAIL_RATE=0 npm run server           # none
+curl localhost:8787/received         # what it has stored
+```
+
+### Trying the offline flow
+
+1. Turn on airplane mode.
+2. Take a photo and add a voice note. Both show as pending.
+3. Kill the app and open it again. Both are still there.
+4. Turn airplane mode off. They upload on their own.
+5. If one fails, it retries by itself after a short wait, or you can tap Retry.
+6. `curl localhost:8787/received` shows both.
 
 ## How it works
 
-**SQLite is the source of truth.** A capture is a row in a `captures` table (`expo-sqlite`, WAL, `synchronous=FULL`). React state is only ever a copy of `SELECT * FROM captures`; after every capture and every sync step the UI re-reads from the database. There's no second copy of the queue in memory that could disagree with disk.
+SQLite is the source of truth. Every capture is a row in one table, and the list on screen is always read back from that table. I don't keep a second copy of the queue in memory, so the UI can't disagree with what's on disk.
 
-**Write first.** Capturing does two things and neither touches the network: copy the picked file into the app's documents directory, then insert the row as `pending`. Only after both have finished does the app try to sync. The picker's own file lives in a cache directory the OS is free to empty, which is why it gets copied. The row stores the path relative to the documents directory, because on iOS the absolute container path can change between app updates.
+Saving a capture never touches the network. The file is copied into the app's documents folder (the picker's own file sits in a cache the OS can clear), then the row is inserted as pending. Only after that does the app try to upload.
 
-**The status is written before the upload, not after.** For each item the engine writes `syncing` and the incremented attempt count to SQLite, then starts the request, then writes `synced` or `error`. If the app dies mid-request, the database says so.
+Before each upload the row is marked syncing and the attempt count goes up, and that is written to disk before the request starts. So if the app dies halfway, the database shows it. On the next launch anything still marked syncing goes back to pending and is sent again.
 
-**Stuck-`syncing` recovery.** On launch, before anything else, any row still marked `syncing` is put back to `pending`. I can't know if the server received it. I don't need to.
+Sending again is safe because the capture's id is also the idempotency key. It's a UUID made on the phone and sent as an `Idempotency-Key` header on every attempt. The server keeps one copy per key and replies "duplicate" to repeats. That covers crashes, timeouts, and the case where the server saved the upload but the response never made it back.
 
-**The idempotency key is the capture id.** The id is a UUID generated on the device at capture time and sent as `Idempotency-Key` on every attempt. The server keeps one copy per key and answers a repeat with `200 {duplicate: true}`. That one decision is what makes "just send it again" correct everywhere: after a crash, after a timeout, after a response that got lost.
+Failed uploads retry with exponential backoff: 1s, 2s, 4s and so on up to 60s, with some jitter so a batch of failures doesn't all retry at the same moment. Retry on an item skips the wait and resets its attempt count. There's no retry limit. I didn't want a counter deciding that someone's site photo gets dropped.
 
-**Retries.** A failed upload becomes `error` with the reason and a `nextRetryAt`. Backoff is exponential, 1s doubling to a 60s cap, times a random 0.5 to 1.0 so failed items don't all come back at once. A timer wakes the queue when the earliest one is due. Tapping Retry on an item resets its attempts and backoff and goes immediately. There's no maximum attempt count: a capture someone took in the field shouldn't get abandoned by a counter.
+The queue runs on launch, when the connection comes back, when the app returns to the foreground, when a retry is due, after a new capture, and from the Sync now button. One run at a time, oldest first. While the phone is offline it doesn't try at all, so items stay pending and don't pile up failed attempts.
 
-**When a sweep runs:** app launch, connection coming back (NetInfo), app returning to the foreground, the retry timer, after each new capture, and the Sync now button. Only one runs at a time; a request that arrives mid-sweep makes it go round once more afterwards. Uploads are sequential, oldest first. While the device reports offline the app doesn't attempt uploads at all, so items stay `pending` and don't rack up pointless failed attempts.
-
-The engine ([`src/syncEngine.ts`](src/syncEngine.ts)) has no React, Expo or SQLite imports. It takes a store (`all()` / `put()`) and an uploader function, which is why it can be tested in plain Node.
+The sync rules are in `src/syncEngine.ts`, which doesn't import React, Expo or SQLite. It takes a store and an upload function, so the tests run in plain Node.
 
 ```
-src/syncEngine.ts      queue rules: sweep, backoff, recovery, manual retry
-src/store.ts           SQLite implementation of the store
-src/uploader.ts        fetch POST with the idempotency header + timeout
-src/files.ts           copying captures into the documents directory
-src/capture.ts         camera / library / mock voice note → file → row
-src/useCaptureQueue.ts wiring: launch, NetInfo, timer, sweep guard
-App.tsx                the screen
-mock-server.mjs        flaky upload endpoint, no dependencies
-tests/                 node --test
+src/syncEngine.ts       queue rules: sweep, backoff, recovery, retry
+src/store.ts            SQLite store
+src/uploader.ts         the POST request
+src/files.ts            copying captures into app storage
+src/capture.ts          camera, library, mock voice note
+src/useCaptureQueue.ts  connects everything to the screen
+App.tsx                 the screen
+mock-server.mjs         the flaky upload endpoint
+tests/                  sync engine tests
 ```
 
 ## Failure modes
 
-| What goes wrong | What happens |
-| --- | --- |
-| **Killed during capture** (between picking and saving) | The file is copied before the row is inserted. Worst case is a file with no row, which is deleted at next launch. Never a row pointing at nothing. If it dies before the copy, that capture never reached the list, the user never saw it as saved. On Android, where the OS can kill the app while the camera is open, the photo is picked up on next launch via the picker's pending result. |
-| **Killed during upload** | The row says `syncing`. Launch recovery flips it to `pending` and it's sent again with the same key. |
-| **Server stored it, response never arrived** | Looks like any other failure from the phone: `error`, retry. The retry hits the dedupe path and gets `200 duplicate`. One copy on the server. The mock server does this on purpose for half of its failures so the path is actually exercised. |
-| **Request hangs** | 15s timeout per upload, then it's a normal failure. One stuck request can't freeze the queue. |
-| **Local file missing or empty** | Checked before each upload. The item goes to `error` with "Local file is missing" instead of being reported as synced with nothing behind it. The row stays so the user can see something was lost. |
-| **Storage full** | The file copy or the insert throws. The user gets a visible "NOT saved" message and no half-written row or file is left. Everything already captured is untouched. |
-| **Permission denied** | Camera refused: a message says so and the photo library opens instead (the system picker needs no permission). Never a crash. |
-| **Clock skew** | `createdAt` is device time, so it's only good for ordering on this device (ties broken by insert order). If the clock jumps backwards after a failure, `nextRetryAt` could be hours away; the engine treats any wait longer than the 60s cap as due. |
-| **Database won't open** | Full-screen message with a Try again button. No fallback to an in-memory queue, because that would accept captures it can't keep. |
+Killed while capturing. The file is copied before the row is inserted, so the worst case is a file with no row, and that gets cleaned up on the next launch. You never get a row with no file behind it. On Android the system can kill the app while the camera is open; the photo is picked up on the next launch.
+
+Killed while uploading. The row is still marked syncing, so on launch it goes back to pending and is sent again with the same key.
+
+Server saved it but the response was lost. To the phone this is just a failed upload, so it retries. The server recognises the key and answers "duplicate", and there's still only one copy. The mock server does this on purpose for half its failures.
+
+Request hangs. Each upload times out after 15 seconds and is then handled like any other failure, so one stuck request doesn't block the queue.
+
+File missing or empty. The file is checked before every upload. If it's gone, the item shows an error saying so. I'd rather show that than mark it synced.
+
+Storage full. The copy or the insert fails, the app says the capture was not saved, and nothing half-written is left behind. Earlier captures aren't affected.
+
+Permission denied. If the camera is refused, the app says so and opens the photo library, which doesn't need a permission.
+
+Clock changes. Capture times come from the phone's clock, so they're only good for ordering on that phone. If the clock jumps back after a failure, the next retry could look hours away, so any wait longer than the 60s cap is treated as due.
+
+Database won't open. The app shows an error with a Try again button. It doesn't fall back to memory, because then it would accept captures it can't keep.
 
 ## What I'd add for production
 
-- **Background uploads.** Right now syncing only happens while the app is open. Real version: iOS background `URLSession` / Android WorkManager so the queue drains with the app closed.
-- **Chunked, resumable uploads.** A 40MB video over a bad site connection shouldn't restart from zero. Something like tus, with the offset stored per capture.
-- **Auth refresh mid-queue.** A 401 should pause the whole queue, refresh once, and resume. Not mark every item as failed.
-- **Treat errors differently.** 5xx and network errors retry; a 4xx like 413 or 422 never will, so it should stop and say why.
-- **Conflict policy.** Captures here are append-only so there's nothing to conflict. Once they can be edited or deleted on two devices, that needs an explicit rule.
-- **Server-assigned ordering.** Device clocks lie. The server should stamp a sequence on receipt and that should be the order everyone else sees.
-- Checksum sent with each upload, so the server can reject a corrupted file. Cleaning up local files some time after sync. Parallel uploads with a small limit.
+- Background uploads (background URLSession on iOS, WorkManager on Android). Right now sync only runs while the app is open.
+- Chunked, resumable uploads, so a large file on a bad connection doesn't start over.
+- Auth handling: on a 401, pause the queue, refresh the token once, carry on.
+- Different handling per error type. A 5xx should retry. A 413 or 422 never will, so it should stop and say why.
+- A conflict policy. Captures are append-only here so nothing can conflict, but edits or deletes from two devices would need a rule.
+- Ordering assigned by the server, since device clocks can't be trusted.
+- A checksum with each upload, cleanup of local files after sync, and a few uploads in parallel.
 
-## Limitations, honestly
+## Limitations
 
-- **The voice note is mocked.** The button writes a small text placeholder file. No microphone, no audio. It goes through the exact same save and sync path as a photo.
-- **Uploads are metadata only.** The request body is `{id, type, createdAt, sizeBytes}` as JSON. The file itself isn't sent. The local file is still required to exist.
-- **The server is a mock.** In-memory, forgets everything on restart, random failures.
-- Sync runs in the foreground only.
-- One dependency beyond the brief: `expo-crypto`, for `randomUUID()`. Also `react-native-safe-area-context` for the notch and `expo-build-properties` to allow plain-http to the mock server in an Android release build.
+- The voice note is mocked. The button writes a small placeholder text file. No microphone and no audio. It goes through the same save and sync path as a photo.
+- Uploads send metadata only (id, type, created time, file size). The file itself isn't sent.
+- The server is a mock. It keeps everything in memory and forgets it on restart.
+- I've run this on an Android emulator. I haven't run it on iOS.
+- Three packages beyond the ones in the brief: `expo-crypto` for UUIDs, `react-native-safe-area-context` for the notch, and `expo-build-properties` so an Android release build can talk to the mock server over plain http.
 
-## What I tested, and how
-
-Automated: `npm test` runs 8 tests against the engine. They cover: a failing upload leaves the item in the store as `error`; the backoff curve and its cap; not-yet-due items are skipped and not written; kill mid-upload (`syncing` is on disk before the request, launch recovery resets it); manual retry; ordering and one-at-a-time; a synced item is never re-sent; clock moved backwards.
-
-On a device: a release build on an Android 15 emulator (Pixel 8), against the mock server. Airplane mode on, captured a voice note and a camera photo, both `pending`; force-stopped and reopened still offline, both still there with zero attempts; airplane mode off, both synced without touching anything. Then with `FAIL_RATE=0.8`: items went to `error`, backed off, retried on their own, and a "stored but response lost" failure came back as a duplicate with one copy on the server. Killed the app during an 8 second upload: reopened to "1 upload was interrupted last time and has been re-queued", synced, one copy on the server. Stopped the server, let an item back off to about a minute, started the server, tapped Retry: uploaded a second later. Denied the camera permission: message shown, library opened, no crash.
-
-Not run on iOS or on a physical phone. Nothing in the code is Android-specific apart from the pending-camera-result recovery, but I haven't seen it run there.
-
-[RECORDING.md](RECORDING.md) has the demo steps.
+`RECORDING.md` has the steps I used for the demo video.
