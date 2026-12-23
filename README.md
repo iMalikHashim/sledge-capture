@@ -118,7 +118,6 @@ Database won't open. The app shows an error with a Try again button. It doesn't 
 - The voice note is mocked. The button writes a small placeholder text file. No microphone and no audio. It goes through the same save and sync path as a photo.
 - Uploads send metadata only (id, type, created time, file size). The file itself isn't sent.
 - The server is a mock. It keeps everything in memory and forgets it on restart.
-- I've run this on an Android emulator. I haven't run it on iOS.
 - Three packages beyond the ones in the brief: `expo-crypto` for UUIDs, `react-native-safe-area-context` for the notch, and `expo-build-properties` so an Android release build can talk to the mock server over plain http.
 
 `RECORDING.md` has the steps I used for the demo video.
